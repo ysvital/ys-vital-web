@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Y&Ş VITAL - Web test</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:16px;background:#f4f7f8;color:#12303a;max-width:560px;margin:auto}
+  h1{font-size:20px;margin:0 0 4px}
+  .card{background:#fff;border-radius:12px;padding:14px;margin:12px 0;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+  button{background:#087f8c;color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:16px;width:100%;margin-top:8px}
+  button.sec{background:#5b7782}
+  button:disabled{opacity:.5}
+  .row{display:flex;justify-content:space-between;padding:3px 0;font-size:14px;border-bottom:1px solid #eef2f3}
+  .big{font-size:40px;font-weight:bold;text-align:center;margin:6px 0}
+  .ok{color:#1b8a3c;font-weight:bold}.bad{color:#c0392b;font-weight:bold}
+  canvas{width:100%;height:120px;background:#0e1f24;border-radius:8px}
+  textarea{width:100%;height:150px;font-size:11px;box-sizing:border-box}
+  video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+  #bar{height:10px;background:#dfe8ea;border-radius:5px;overflow:hidden}
+  #barin{height:100%;width:0;background:#087f8c}
+</style>
+</head>
+<body>
+<h1>Y&Ş VITAL - Web test sayfası</h1>
+<div style="font-size:13px;color:#5b7782">Amaç: telefonunuzda flaşın yanıp yanmadığını ve nabız sinyalinin gelip gelmediğini denemek. Tıbbi değerlendirme yerine geçmez.</div>
+
+<div class="card">
+  <b>Nasıl yapılır</b>
+  <ol style="font-size:14px;padding-left:18px;margin:6px 0">
+    <li>"Başlat"a basın ve kamera iznini verin.</li>
+    <li>Parmağınızın ucuyla arka kamerayı ve flaşı birlikte hafifçe kapatın.</li>
+    <li>Sayaç bitene kadar kıpırdamadan bekleyin.</li>
+  </ol>
+  <button id="start">Başlat</button>
+  <button id="stop" class="sec" disabled>Durdur</button>
+</div>
+
+<div class="card">
+  <div id="msg" style="font-size:15px;min-height:22px">Hazır.</div>
+  <div id="bar"><div id="barin"></div></div>
+  <canvas id="chart" width="520" height="120"></canvas>
+  <div class="big"><span id="bpm">--</span> <span style="font-size:16px">atım/dk</span></div>
+  <div style="text-align:center;font-size:13px">Sinyal kalitesi: <span id="qual">--</span></div>
+</div>
+
+<div class="card">
+  <b>Teknik kontrol</b>
+  <div class="row"><span>Tarayıcı bu kameraya torch yeteneği bildiriyor mu</span><span id="c_cap">-</span></div>
+  <div class="row"><span>Flaşı açma komutu kabul edildi mi</span><span id="c_apply">-</span></div>
+  <div class="row"><span>Kare hızı (FPS)</span><span id="c_fps">-</span></div>
+  <div class="row"><span>Kırmızı / Yeşil / Mavi ort.</span><span id="c_rgb">-</span></div>
+  <div class="row"><span>Parmak algılandı mı</span><span id="c_finger">-</span></div>
+  <div class="row"><span>Pozlama kilidi desteği</span><span id="c_exp">-</span></div>
+</div>
+
+<div class="card">
+  <b>Rapor (bana gönderin)</b>
+  <textarea id="report" readonly></textarea>
+  <button id="copy" class="sec">Raporu kopyala</button>
+</div>
+
+<video id="v" playsinline muted autoplay></video>
+<canvas id="w" width="48" height="48" style="display:none"></canvas>
+
+<script>
+// ---------- ayarlar ----------
+const WARMUP_MS = 4000, MEASURE_S = 30, FINGER_MIN_RED = 100, FINGER_RATIO = 0.6;
+
+// ---------- analiz (saf fonksiyonlar) ----------
+function resample(t, x, fs){
+  const out=[]; const t0=t[0], t1=t[t.length-1];
+  let j=0;
+  for(let tt=t0; tt<=t1; tt+=1/fs){
+    while(j<t.length-2 && t[j+1]<tt) j++;
+    const a=t[j], b=t[j+1]; const w=(b===a)?0:(tt-a)/(b-a);
+    out.push(x[j]+(x[j+1]-x[j])*Math.min(Math.max(w,0),1));
+  }
+  return out;
+}
+function movAvg(x, n){
+  const out=new Array(x.length).fill(0); let s=0;
+  const q=[];
+  for(let i=0;i<x.length;i++){
+    q.push(x[i]); s+=x[i];
+    if(q.length>n) s-=q.shift();
+    out[i]=s/q.length;
+  }
+  return out;
+}
+// 0.5 Hz yüksek geçiren + ~3 Hz alçak geçiren: hareketli ortalama farkları
+function bandpass(x, fs){
+  const lp = movAvg(x, Math.max(1, Math.round(fs/4)));       // ~ alçak geçiren
+  const lp2 = movAvg(lp, Math.max(1, Math.round(fs/4)));
+  const base = movAvg(lp2, Math.round(fs*1.5));               // yavaş taban
+  return lp2.map((v,i)=>v-base[i]);
+}
+function estimateBpm(t, x){
+  const fs=30;
+  if(t.length<fs*8) return null;
+  const y = bandpass(resample(t,x,fs), fs);
+  const n=y.length;
+  const mean=y.reduce((a,b)=>a+b,0)/n;
+  const z=y.map(v=>v-mean);
+  let e0=0; for(const v of z) e0+=v*v;
+  if(e0<1e-9) return null;
+  const minLag=Math.floor(fs*60/150), maxLag=Math.ceil(fs*60/45);
+  const ac=[]; 
+  for(let lag=0; lag<=maxLag+1; lag++){
+    let s=0; for(let i=0;i+lag<n;i++) s+=z[i]*z[i+lag];
+    ac.push(s/e0);
+  }
+  let best=-1, bl=-1;
+  for(let l=minLag; l<=maxLag; l++){
+    if(ac[l]>ac[l-1] && ac[l]>=ac[l+1] && ac[l]>best){best=ac[l];bl=l;}
+  }
+  if(bl<0 || best<=0) return null;
+  // parabolik iyileştirme
+  const a=ac[bl-1], b=ac[bl], c=ac[bl+1];
+  const den=(a-2*b+c); const off = den!==0 ? 0.5*(a-c)/den : 0;
+  const lag=bl+off;
+  return {bpm:60*fs/lag, quality:Math.max(0,Math.min(1,best)), signal:y};
+}
+if (typeof module!=='undefined') module.exports={estimateBpm,resample,bandpass};
+
+// ---------- tarayıcı kısmı ----------
+if (typeof document!=='undefined'){
+const $=id=>document.getElementById(id);
+let stream=null, track=null, running=false, raf=0;
+let frames=0, fpsT0=0, fps=0;
+let T=[], R=[], G=[], B=[];
+let fingerSince=0, startMeasure=0;
+const info={ua:navigator.userAgent, platform:navigator.platform};
+const cv=$('w'), cx=cv.getContext('2d',{willReadFrequently:true});
+
+function setMsg(s){ $('msg').textContent=s; }
+function yn(el,ok,txt){ el.textContent=txt||(ok?'Evet':'Hayır'); el.className=ok?'ok':'bad'; }
+
+async function start(){
+  $('start').disabled=true; $('stop').disabled=false;
+  T=[];R=[];G=[];B=[]; fingerSince=0; startMeasure=0; frames=0; fpsT0=performance.now();
+  $('bpm').textContent='--'; $('qual').textContent='--'; $('barin').style.width='0';
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,
+      video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:30}}});
+  }catch(e){ setMsg('Kamera açılamadı: '+e.name); info.cameraError=e.name+': '+e.message; makeReport(); $('start').disabled=false; return; }
+  track=stream.getVideoTracks()[0];
+  const v=$('v'); v.srcObject=stream; try{await v.play();}catch(e){}
+  let caps={}; try{ caps=track.getCapabilities?track.getCapabilities():{}; }catch(e){}
+  info.capabilities=Object.keys(caps);
+  info.torchCapability = ('torch' in caps);
+  yn($('c_cap'), info.torchCapability);
+  let sup={}; try{ sup=navigator.mediaDevices.getSupportedConstraints(); }catch(e){}
+  info.supportedTorch = !!sup.torch;
+  // flaşı açmayı her halükarda dene (bazı iOS sürümleri yeteneği yanlış bildirir)
+  try{
+    await track.applyConstraints({advanced:[{torch:true}]});
+    info.torchApplied=true; yn($('c_apply'),true,'Evet (kabul edildi)');
+  }catch(e){
+    info.torchApplied=false; info.torchError=e.name+': '+e.message; yn($('c_apply'),false,'Hayır ('+e.name+')');
+  }
+  info.exposureModes = caps.exposureMode||null; info.focusModes = caps.focusMode||null;
+  $('c_exp').textContent = caps.exposureMode ? ('Var: '+caps.exposureMode.join(',')) : 'Yok / bilinmiyor';
+  running=true; setMsg('Parmağınızı kamera ve flaşın üzerine koyun.');
+  loop();
+}
+
+function stopAll(){
+  running=false; cancelAnimationFrame(raf);
+  if(track){ try{track.applyConstraints({advanced:[{torch:false}]});}catch(e){} }
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  $('start').disabled=false; $('stop').disabled=true;
+}
+
+function loop(){
+  if(!running) return;
+  const v=$('v');
+  if(v.videoWidth>0){
+    cx.drawImage(v,0,0,48,48);
+    const d=cx.getImageData(12,12,24,24).data; // merkez
+    let r=0,g=0,b=0,n=d.length/4;
+    for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2];}
+    r/=n;g/=n;b/=n;
+    const now=performance.now();
+    frames++; if(now-fpsT0>1000){ fps=frames*1000/(now-fpsT0); frames=0; fpsT0=now; $('c_fps').textContent=fps.toFixed(1); }
+    $('c_rgb').textContent=r.toFixed(0)+' / '+g.toFixed(0)+' / '+b.toFixed(0);
+    const finger = r>FINGER_MIN_RED && (g/Math.max(r,1))<FINGER_RATIO;
+    yn($('c_finger'),finger);
+    info.lastRGB=[+r.toFixed(1),+g.toFixed(1),+b.toFixed(1)];
+    if(!finger){
+      fingerSince=0; startMeasure=0; T=[];R=[];G=[];B=[];
+      setMsg('Parmak algılanmadı. Kamerayı ve flaşı parmağınızla örtün.');
+      $('barin').style.width='0';
+    } else {
+      if(!fingerSince) fingerSince=now;
+      const sinceFinger=now-fingerSince;
+      if(sinceFinger<WARMUP_MS){
+        setMsg('Sinyal oturuyor, kıpırdamayın… '+Math.ceil((WARMUP_MS-sinceFinger)/1000)+' sn');
+      } else {
+        if(!startMeasure) startMeasure=now;
+        const el=(now-startMeasure)/1000;
+        T.push(now/1000); R.push(r); G.push(g); B.push(b);
+        $('barin').style.width=Math.min(100,100*el/MEASURE_S)+'%';
+        setMsg('Ölçülüyor… '+Math.max(0,Math.ceil(MEASURE_S-el))+' sn');
+        draw();
+        if(el>=MEASURE_S){ finish(); return; }
+      }
+    }
+  }
+  if(v.requestVideoFrameCallback){ v.requestVideoFrameCallback(()=>loop()); } else { raf=requestAnimationFrame(loop); }
+}
+
+function draw(){
+  const c=$('chart'), g=c.getContext('2d'); g.clearRect(0,0,c.width,c.height);
+  const n=Math.min(R.length,300); if(n<5) return;
+  const seg=R.slice(-n); const mn=Math.min(...seg), mx=Math.max(...seg); const rg=(mx-mn)||1;
+  g.strokeStyle='#4dd0e1'; g.lineWidth=2; g.beginPath();
+  seg.forEach((v,i)=>{ const x=i/(n-1)*c.width, y=c.height-6-(v-mn)/rg*(c.height-12); i?g.lineTo(x,y):g.moveTo(x,y); });
+  g.stroke();
+}
+
+function finish(){
+  stopAll();
+  const res=estimateBpm(T,R);
+  const dur=T[T.length-1]-T[0];
+  info.measureSeconds=+dur.toFixed(1); info.samples=T.length; info.fpsLast=+fps.toFixed(1);
+  const m=a=>a.reduce((x,y)=>x+y,0)/a.length;
+  info.meanR=+m(R).toFixed(1); info.meanG=+m(G).toFixed(1); info.meanB=+m(B).toFixed(1);
+  if(res){
+    info.bpm=+res.bpm.toFixed(1); info.quality=+res.quality.toFixed(2);
+    $('bpm').textContent=Math.round(res.bpm); $('qual').textContent=res.quality.toFixed(2);
+    setMsg(res.quality>=0.3?'Ölçüm tamamlandı.':'Ölçüm bitti ama sinyal zayıf, sonuç güvenilmez.');
+  } else { info.bpm=null; setMsg('Nabız hesaplanamadı (sinyal çok zayıf).'); }
+  makeReport();
+}
+
+function makeReport(){
+  $('report').value=JSON.stringify(info,null,1);
+}
+$('start').onclick=start;
+$('stop').onclick=()=>{stopAll(); setMsg('Durduruldu.'); makeReport();};
+$('copy').onclick=async()=>{ makeReport(); const t=$('report'); t.select();
+  try{ await navigator.clipboard.writeText(t.value); setMsg('Rapor kopyalandı.'); }catch(e){ document.execCommand('copy'); setMsg('Rapor kopyalandı.'); } };
+makeReport();
+}
+</script>
+</body>
+</html>
